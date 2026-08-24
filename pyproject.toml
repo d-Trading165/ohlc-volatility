@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ohlc-volatility"
+version = "0.1.0"
+description = "Range-based volatility estimators (Parkinson, Garman-Klass, Rogers-Satchell, Yang-Zhang), adaptive volatility analysis and GARCH-suitability diagnostics"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Daniel S. E. Hill" }]
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.24", "scipy>=1.10"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "hypothesis>=6"]
+
+[tool.setuptools]
+packages = ["ohlc_volatility"]
