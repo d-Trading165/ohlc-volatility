@@ -45,21 +45,65 @@ pip install -e ".[dev]"
 ## Usage
 
 ```python
+import numpy as np
 from ohlc_volatility import VolatilityCalculator
+
+# Example data: 250 daily bars cut from a driftless random walk whose true
+# volatility is 20% a year. Any four equal-length OHLC arrays work the same.
+rng = np.random.default_rng(0)
+ticks = rng.normal(0, 0.20 / np.sqrt(252 * 390), 250 * 390)
+log_price = (np.log(100) + np.cumsum(ticks)).reshape(250, 390)
+open_prices = np.exp(log_price[:, 0])
+high_prices = np.exp(log_price.max(axis=1))
+low_prices = np.exp(log_price.min(axis=1))
+close_prices = np.exp(log_price[:, -1])
 
 calc = VolatilityCalculator()
 
-# Range-based estimators over OHLC arrays
-result = calc.calculate_non_garch_market_models(
-    open_prices, high_prices, low_prices, close_prices
+# Range-based estimators over OHLC arrays, side by side on one scale:
+# volatility per year by default, per bar with annualize=False
+result = calc.calculate_enhanced_historical_volatility(
+    close_prices,
+    high_data=high_prices,
+    low_data=low_prices,
+    open_data=open_prices,
+    period=20,
 )
+estimates = {
+    "close-to-close": result["current_cc_vol"],
+    "Parkinson": result["current_parkinson"],
+    "Garman-Klass": result["current_gk"],
+    "Rogers-Satchell": result["current_rs"],
+    "Yang-Zhang": result["current_yz"],
+}
+for name, value in estimates.items():
+    print(f"{name:16s}{value:.3f}")
 
 # Adaptive indicator family over a close series
-bands = calc.calculate(close_prices, method="adaptive_bollinger")
+indicators = calc.calculate(close_prices)
+bands = indicators["bollinger_bands"]
 
 # Should you even fit GARCH to this series?
-verdict = calc.calculate_advanced_garch_models(close_prices)
+verdict = calc.calculate_arch_effect_detection(close_prices)
+print("fit GARCH?", bool(verdict["garch_recommended"]))
 ```
+
+```text
+close-to-close  0.168
+Parkinson       0.175
+Garman-Klass    0.177
+Rogers-Satchell 0.181
+Yang-Zhang      0.179
+fit GARCH? False
+```
+
+The five estimates of the latest 20-bar window sit together, a little under
+the true 0.20, and the GARCH verdict is `False`, as it should be for a random
+walk with constant volatility. A 20-bar window is a small sample: this one
+happens to read low. Averaged over many simulated paths the estimators read
+0.94 to 0.99 of the true value (`tests/test_known_volatility.py`), the range
+estimators a few percent low because a path sampled in discrete steps never
+quite reaches its true high and low.
 
 Methods follow a validate-then-calculate contract (`MathCalculator` base,
 vendored in `base.py`): inputs are validated up front and raise
@@ -72,10 +116,15 @@ and return them in the result payload rather than halting a pipeline mid-run.
 pytest -q
 ```
 
-23 tests, including property-based tests (Hypothesis) that fuzz the
-estimators across generated price paths. 21 of the 23 need only NumPy; the
+48 tests, including property-based tests (Hypothesis) that fuzz the
+estimators across generated price paths. 46 of the 48 need only NumPy; the
 remaining two exercise the SciPy-backed risk-metric and jump-detection paths
 and are covered in CI, where SciPy is installed.
+
+`tests/test_known_volatility.py` holds the estimators to a number: it
+simulates driftless prices with a known volatility under a fixed seed and
+asserts that the mean of each estimator, per year and per bar, lands within
+a stated tolerance of it. It also runs the Usage example above as written.
 
 ## Honest notes on scope
 

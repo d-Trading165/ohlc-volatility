@@ -44,6 +44,16 @@ class VolatilityCalculator(MathCalculator):
     regime-aware calculations.
     """
 
+    # Enhanced historical volatility: estimator series key -> key holding its
+    # latest value. The names do not follow one pattern, so go through this.
+    _ESTIMATOR_CURRENT_KEYS = {
+        "close_to_close": "current_cc_vol",
+        "parkinson": "current_parkinson",
+        "garman_klass": "current_gk",
+        "rogers_satchell": "current_rs",
+        "yang_zhang": "current_yz",
+    }
+
     def calculate(
         self, data: Union[np.ndarray, List[float]], **params
     ) -> Dict[str, Any]:
@@ -1529,6 +1539,14 @@ class VolatilityCalculator(MathCalculator):
 
         Returns:
             Dictionary with multiple volatility estimators and contextual analysis
+
+        Every estimator series (``close_to_close``, ``parkinson``,
+        ``garman_klass``, ``rogers_satchell``, ``yang_zhang``) and its latest
+        value (``current_cc_vol``, ``current_parkinson``, ``current_gk``,
+        ``current_rs``, ``current_yz``) is a volatility on one scale: per
+        year (per-bar volatility times sqrt(252)) when ``annualize`` is true,
+        the default, and per bar when it is false. ``annualized`` in the
+        result says which.
         """
         if self._logger:
             self._logger.log_calculation_start(
@@ -1701,29 +1719,26 @@ class VolatilityCalculator(MathCalculator):
                 )
                 results.update(adaptive_params)
 
-            # Annualization with regime adjustment
+            # Annualization: one scale for every estimator, applied to the
+            # series and to its current value alike. The regime multiplier
+            # is not part of the estimate; it only moves the signal
+            # thresholds in _generate_enhanced_volatility_signal.
+            results["annualized"] = bool(annualize)
             if annualize:
                 scaling_factor = np.sqrt(252)  # Daily to annual
-                if regime_aware and "regime_multiplier" in results:
-                    scaling_factor *= results["regime_multiplier"]
 
-                for key in [
-                    "close_to_close",
-                    "parkinson",
-                    "garman_klass",
-                    "rogers_satchell",
-                    "yang_zhang",
-                ]:
-                    if key in results and isinstance(results[key], np.ndarray):
-                        results[key] = results[key] * scaling_factor
-                    if f'current_{key.replace("_", "_")}' in results:
-                        current_key = f'current_{key.replace("_", "_")}'
-                        if current_key in results and not np.isnan(
-                            results[current_key]
-                        ):
-                            results[current_key] = (
-                                results[current_key] * scaling_factor
-                            )
+                for (
+                    series_key,
+                    current_key,
+                ) in self._ESTIMATOR_CURRENT_KEYS.items():
+                    if isinstance(results.get(series_key), np.ndarray):
+                        results[series_key] = (
+                            results[series_key] * scaling_factor
+                        )
+                    if current_key in results:
+                        results[current_key] = (
+                            results[current_key] * scaling_factor
+                        )
 
             # Generate contextual signals
             results[
@@ -2245,21 +2260,21 @@ class VolatilityCalculator(MathCalculator):
         low = np.maximum(low, 1e-8)
         close = np.maximum(close, 1e-8)
 
-        log_ho = np.log(high / open_data)
-        log_lo = np.log(low / open_data)
+        # Garman-Klass (1980): 0.5 * ln(H/L)^2 - (2 ln 2 - 1) * ln(C/O)^2
+        log_hl = np.log(high / low)
         log_co = np.log(close / open_data)
 
         gk_variance = (
-            log_ho * log_ho
-            + log_lo * log_lo
-            - (2 * np.log(2) - 1) * log_co * log_co
+            0.5 * log_hl * log_hl - (2 * np.log(2) - 1) * log_co * log_co
         )
 
         # Rolling average
         rolling_gk = np.full(len(gk_variance), np.nan)
         for i in range(period - 1, len(gk_variance)):
+            # Bars that break low <= open, close <= high can push the mean
+            # below zero; report zero rather than NaN for those.
             rolling_gk[i] = np.sqrt(
-                np.mean(gk_variance[i - period + 1:i + 1])
+                max(np.mean(gk_variance[i - period + 1:i + 1]), 0.0)
             )
 
         return rolling_gk
@@ -2391,14 +2406,19 @@ class VolatilityCalculator(MathCalculator):
     def _analyze_volatility_efficiency(
         self, vol_results: Dict
     ) -> Dict[str, Any]:
-        """Analyze efficiency of different volatility estimators."""
-        estimators = [
-            "close_to_close",
-            "parkinson",
-            "garman_klass",
-            "rogers_satchell",
-            "yang_zhang",
-        ]
+        """
+        Rank the estimators by how steady their rolling series is.
+
+        The score is mean^2 / variance of each estimator's rolling series
+        (the inverse of its squared coefficient of variation), so it does not
+        depend on the price scale, the bar length or whether the series is
+        annualised, and an estimator gains nothing by reading low.
+        ``efficiency_improvement`` is the best score over the close-to-close
+        score. On a series whose true volatility is constant this tracks
+        sampling efficiency; where volatility itself moves, a steadier series
+        can also mean a slower one, so read it as a guide, not a test.
+        """
+        estimators = list(self._ESTIMATOR_CURRENT_KEYS)
         available = [
             est
             for est in estimators
@@ -2408,22 +2428,30 @@ class VolatilityCalculator(MathCalculator):
         if len(available) < 2:
             return {"efficiency_analysis": "insufficient_estimators"}
 
-        # Simple efficiency ranking based on variance
+        # Scale-free ranking: squared mean over variance of each series
         efficiency_scores = {}
         for est in available:
             vol_series = vol_results[est]
             valid_values = vol_series[~np.isnan(vol_series)]
             if len(valid_values) > 1:
-                efficiency_scores[est] = 1 / (np.var(valid_values) + 1e-8)
+                mean_sq = float(np.mean(valid_values)) ** 2
+                variance = float(np.var(valid_values))
+                # A flat series (constant prices) has nothing to rank
+                if variance > 1e-12 * mean_sq and mean_sq > 0:
+                    efficiency_scores[est] = mean_sq / variance
 
         if efficiency_scores:
             best = max(efficiency_scores, key=efficiency_scores.get)
-            return {
+            result = {
                 "efficiency_scores": efficiency_scores,
                 "best_estimator": best,
-                "efficiency_improvement": efficiency_scores[best]
-                / efficiency_scores.get("close_to_close", 1),
             }
+            if "close_to_close" in efficiency_scores:
+                result["efficiency_improvement"] = (
+                    efficiency_scores[best]
+                    / efficiency_scores["close_to_close"]
+                )
+            return result
 
         return {"efficiency_analysis": "calculation_failed"}
 
@@ -2463,13 +2491,14 @@ class VolatilityCalculator(MathCalculator):
 
         # Use best available estimator
         best_estimator = vol_results.get("best_estimator", "close_to_close")
-        if (
-            best_estimator != "close_to_close"
-            and f'current_{best_estimator.replace("_", "_")}' in vol_results
-        ):
-            current_vol = vol_results[
-                f'current_{best_estimator.replace("_", "_")}'
-            ]
+        best_key = self._ESTIMATOR_CURRENT_KEYS.get(best_estimator)
+        if best_key in vol_results and not np.isnan(vol_results[best_key]):
+            current_vol = vol_results[best_key]
+
+        # The thresholds below are annual volatilities, so compare on that
+        # scale whichever one the caller asked the estimates to be on.
+        if not vol_results.get("annualized", True):
+            current_vol = current_vol * np.sqrt(252)
 
         # Regime-adjusted thresholds
         regime_multiplier = vol_results.get("regime_multiplier", 1.0)
@@ -3736,17 +3765,39 @@ class VolatilityCalculator(MathCalculator):
         }
 
     def calculate_realized_volatility_models(
-        self, high: np.ndarray, low: np.ndarray, close: np.ndarray, **kwargs
+        self,
+        high: np.ndarray,
+        low: np.ndarray,
+        close: np.ndarray,
+        open_data: np.ndarray = None,
+        **kwargs,
     ) -> Dict[str, Any]:
         """
-        Calculate advanced realized volatility estimators with contextual intelligence.
+        Calculate range-based realized volatility estimators over a sample.
 
         Mathematical Models:
-        - Garman-Klass volatility estimator
-        - Parkinson range-based estimator
-        - Rogers-Satchell estimator
-        - Yang-Zhang estimator with drift correction
-        - Realized kernel for high-frequency data
+        - Garman-Klass: 0.5 * ln(H/L)^2 - (2 ln 2 - 1) * ln(C/O)^2
+        - Parkinson: ln(H/L)^2 / (4 ln 2)
+        - Rogers-Satchell: ln(H/C) * ln(H/O) + ln(L/C) * ln(L/O)
+        - Yang-Zhang: overnight variance + k * open-to-close variance
+          + (1 - k) * Rogers-Satchell
+
+        Args:
+            high, low, close: Price arrays of equal length, at least 3 bars
+            open_data: Opening prices (optional). Without them the previous
+                close stands in for each open, which is exact only when there
+                is no overnight gap. The first bar then has no open, so the
+                estimators that need one leave it as NaN and skip it.
+            **kwargs: Parameters including volatility_regime
+
+        Returns:
+            One dictionary per estimator, plus ``open_source`` naming where
+            the opens came from. In each estimator dictionary
+            ``daily_estimates``, ``current_estimate`` and
+            ``average_variance`` (and Garman-Klass's ``rolling_5d`` and
+            ``rolling_20d``) are per-bar variances; ``average_volatility``
+            is sqrt(average_variance), a per-bar volatility; ``annualized``
+            is sqrt(252 * average_variance), a volatility per year.
         """
         if self._logger:
             self._logger.log_calculation_start(
@@ -3760,11 +3811,17 @@ class VolatilityCalculator(MathCalculator):
             high,
             low,
             close,
+            open_data,
             **kwargs,
         )
 
     def _calculate_realized_volatility_models(
-        self, high: np.ndarray, low: np.ndarray, close: np.ndarray, **kwargs
+        self,
+        high: np.ndarray,
+        low: np.ndarray,
+        close: np.ndarray,
+        open_data: np.ndarray = None,
+        **kwargs,
     ) -> Dict[str, Any]:
         """Internal method for realized volatility calculations."""
 
@@ -3773,6 +3830,26 @@ class VolatilityCalculator(MathCalculator):
             raise ValidationError(
                 "High, low, and close arrays must have equal length"
             )
+        if open_data is not None and len(open_data) != len(close):
+            raise ValidationError(
+                "Open array must have the same length as high, low, and close"
+            )
+        if len(close) < 3:
+            raise ValidationError(
+                "Realized volatility estimators need at least 3 bars"
+            )
+
+        high = np.asarray(high, dtype=float)
+        low = np.asarray(low, dtype=float)
+        close = np.asarray(close, dtype=float)
+
+        if open_data is None:
+            # Previous close stands in for the open; bar 0 has none
+            open_prices = np.concatenate([[np.nan], close[:-1]])
+            open_source = "previous_close"
+        else:
+            open_prices = np.asarray(open_data, dtype=float)
+            open_source = "open_data"
 
         # Get contextual information
         volatility_regime = kwargs.get(
@@ -3783,7 +3860,7 @@ class VolatilityCalculator(MathCalculator):
 
         # Garman-Klass estimator
         realized_vol_results["garman_klass"] = self._calculate_garman_klass(
-            high, low, close
+            high, low, close, open_prices
         )
 
         # Parkinson estimator
@@ -3794,11 +3871,11 @@ class VolatilityCalculator(MathCalculator):
         # Rogers-Satchell estimator
         realized_vol_results[
             "rogers_satchell"
-        ] = self._calculate_rogers_satchell(high, low, close)
+        ] = self._calculate_rogers_satchell(high, low, close, open_prices)
 
         # Yang-Zhang estimator
         realized_vol_results["yang_zhang"] = self._calculate_yang_zhang(
-            high, low, close
+            high, low, close, open_prices
         )
 
         # Efficiency comparison
@@ -3815,42 +3892,72 @@ class VolatilityCalculator(MathCalculator):
             "contextual_recommendations"
         ] = contextual_recommendations
 
+        realized_vol_results["open_source"] = open_source
+
         return realized_vol_results
 
+    def _summarize_variance_estimates(
+        self, daily_variance: np.ndarray
+    ) -> Dict[str, Any]:
+        """
+        Summarise per-bar variance estimates on explicit scales.
+
+        The variances are averaged first and the square root taken after,
+        so ``annualized`` is sqrt(252 * mean variance): a volatility per
+        year, comparable across estimators. Bars with no estimate (NaN) are
+        skipped.
+        """
+        average_variance = float(np.nanmean(daily_variance))
+        average_volatility = float(np.sqrt(max(average_variance, 0.0)))
+
+        return {
+            "daily_estimates": daily_variance,
+            "average_variance": average_variance,
+            "average_volatility": average_volatility,
+            "current_estimate": daily_variance[-1],
+            "annualized": average_volatility * np.sqrt(252),
+        }
+
     def _calculate_garman_klass(
-        self, high: np.ndarray, low: np.ndarray, close: np.ndarray
+        self,
+        high: np.ndarray,
+        low: np.ndarray,
+        close: np.ndarray,
+        open_prices: np.ndarray,
     ) -> Dict[str, Any]:
         """Calculate Garman-Klass volatility estimator."""
         # Garman-Klass formula: 0.5 * ln(H/L)^2 - (2*ln(2)-1) * ln(C/O)^2
-        # Simplified without open prices (assuming previous close as open)
 
         log_hl_ratio = np.log(high / low)
-        gk_estimator = 0.5 * log_hl_ratio**2
+        log_co_ratio = np.log(close / open_prices)
 
-        # Daily estimates
-        daily_gk = gk_estimator
+        # Daily variance estimates
+        daily_gk = (
+            0.5 * log_hl_ratio**2 - (2 * np.log(2) - 1) * log_co_ratio**2
+        )
 
-        # Rolling averages
-        if len(daily_gk) >= 5:
-            rolling_5d = np.convolve(daily_gk, np.ones(5) / 5, mode="valid")
+        # Rolling averages over the bars that have an estimate
+        valid_gk = daily_gk[~np.isnan(daily_gk)]
+        if len(valid_gk) >= 5:
+            rolling_5d = np.convolve(valid_gk, np.ones(5) / 5, mode="valid")
             rolling_20d = (
-                np.convolve(daily_gk, np.ones(20) / 20, mode="valid")
-                if len(daily_gk) >= 20
-                else np.array([np.mean(daily_gk)])
+                np.convolve(valid_gk, np.ones(20) / 20, mode="valid")
+                if len(valid_gk) >= 20
+                else np.array([np.mean(valid_gk)])
             )
         else:
-            rolling_5d = np.array([np.mean(daily_gk)])
-            rolling_20d = np.array([np.mean(daily_gk)])
+            rolling_5d = np.array([np.mean(valid_gk)])
+            rolling_20d = np.array([np.mean(valid_gk)])
 
-        return {
-            "daily_estimates": daily_gk,
-            "average_volatility": np.mean(daily_gk),
-            "current_estimate": daily_gk[-1],
-            "rolling_5d": rolling_5d,
-            "rolling_20d": rolling_20d,
-            "annualized": np.mean(daily_gk) * np.sqrt(252),
-            "efficiency_ratio": 1.0,  # Benchmark efficiency
-        }
+        result = self._summarize_variance_estimates(daily_gk)
+        result.update(
+            {
+                "rolling_5d": rolling_5d,
+                "rolling_20d": rolling_20d,
+                "efficiency_ratio": 1.0,  # Benchmark efficiency
+            }
+        )
+        return result
 
     def _calculate_parkinson(
         self, high: np.ndarray, low: np.ndarray
@@ -3861,85 +3968,83 @@ class VolatilityCalculator(MathCalculator):
         log_hl_ratio = np.log(high / low)
         parkinson_estimator = (1 / (4 * np.log(2))) * log_hl_ratio**2
 
-        return {
-            "daily_estimates": parkinson_estimator,
-            "average_volatility": np.mean(parkinson_estimator),
-            "current_estimate": parkinson_estimator[-1],
-            "annualized": np.mean(parkinson_estimator) * np.sqrt(252),
-            "efficiency_ratio": 3.39,  # Theoretical efficiency vs. close-to-close
-        }
+        result = self._summarize_variance_estimates(parkinson_estimator)
+        # Theoretical efficiency vs. close-to-close
+        result["efficiency_ratio"] = 3.39
+        return result
 
     def _calculate_rogers_satchell(
-        self, high: np.ndarray, low: np.ndarray, close: np.ndarray
+        self,
+        high: np.ndarray,
+        low: np.ndarray,
+        close: np.ndarray,
+        open_prices: np.ndarray,
     ) -> Dict[str, Any]:
         """Calculate Rogers-Satchell volatility estimator (drift-free)."""
         # RS formula: ln(H/C) * ln(H/O) + ln(L/C) * ln(L/O)
-        # Simplified using previous close as open
-
-        open_proxy = np.concatenate(
-            [[close[0]], close[:-1]]
-        )  # Use previous close as open
 
         log_hc = np.log(high / close)
-        log_ho = np.log(high / open_proxy)
+        log_ho = np.log(high / open_prices)
         log_lc = np.log(low / close)
-        log_lo = np.log(low / open_proxy)
+        log_lo = np.log(low / open_prices)
 
         rs_estimator = log_hc * log_ho + log_lc * log_lo
 
-        return {
-            "daily_estimates": rs_estimator,
-            "average_volatility": np.mean(rs_estimator),
-            "current_estimate": rs_estimator[-1],
-            "annualized": np.mean(rs_estimator) * np.sqrt(252),
-            "drift_free": True,
-            "efficiency_ratio": 1.0,  # Benchmark for drift-free estimators
-        }
+        result = self._summarize_variance_estimates(rs_estimator)
+        result.update(
+            {
+                "drift_free": True,
+                "efficiency_ratio": 1.0,  # Benchmark for drift-free estimators
+            }
+        )
+        return result
 
     def _calculate_yang_zhang(
-        self, high: np.ndarray, low: np.ndarray, close: np.ndarray
+        self,
+        high: np.ndarray,
+        low: np.ndarray,
+        close: np.ndarray,
+        open_prices: np.ndarray,
     ) -> Dict[str, Any]:
         """Calculate Yang-Zhang volatility estimator with drift correction."""
-        # Combine overnight, Garman-Klass, and Rogers-Satchell components
+        # Yang-Zhang (2000): var(overnight) + k * var(open-to-close)
+        # + (1 - k) * mean(Rogers-Satchell), with sample variances.
+        # Bar 0 has no previous close, so every term runs over bars 1..n-1.
 
-        open_proxy = np.concatenate([[close[0]], close[:-1]])
-
-        # Overnight component
-        overnight = np.log(
-            open_proxy / np.concatenate([[close[0]], close[:-1]])
-        )
-        overnight[0] = 0  # No overnight for first observation
-
-        # Opening component
-        opening = np.log(close / open_proxy)
-
-        # Garman-Klass component
-        log_hl = np.log(high / low)
-        gk_component = 0.5 * log_hl**2
+        overnight = np.log(open_prices[1:] / close[:-1])
+        open_to_close = np.log(close[1:] / open_prices[1:])
 
         # Rogers-Satchell component
-        rs_component = np.log(high / close) * np.log(
-            high / open_proxy
-        ) + np.log(low / close) * np.log(low / open_proxy)
+        rs_component = np.log(high[1:] / close[1:]) * np.log(
+            high[1:] / open_prices[1:]
+        ) + np.log(low[1:] / close[1:]) * np.log(low[1:] / open_prices[1:])
 
-        # Yang-Zhang estimator (simplified weighting)
-        k = 0.34 / (1.34 + 1)  # Drift adjustment factor
-        yz_estimator = (
-            overnight**2
-            + k * opening**2
-            + (1 - k) * (gk_component - rs_component)
+        n_bars = len(overnight)
+        k = 0.34 / (1.34 + (n_bars + 1) / (n_bars - 1))
+
+        # Per-bar squared deviations, scaled so that their mean is the
+        # unbiased sample variance
+        unbias = n_bars / (n_bars - 1)
+        overnight_sq = unbias * (overnight - np.mean(overnight)) ** 2
+        opening_sq = unbias * (open_to_close - np.mean(open_to_close)) ** 2
+
+        yz_estimator = overnight_sq + k * opening_sq + (1 - k) * rs_component
+
+        def pad(values: np.ndarray) -> np.ndarray:
+            # Keep every series aligned with the input bars
+            return np.concatenate([[np.nan], values])
+
+        result = self._summarize_variance_estimates(pad(yz_estimator))
+        result.update(
+            {
+                "overnight_component": pad(overnight_sq),
+                "opening_component": pad(opening_sq),
+                "intraday_component": pad(rs_component),
+                "k": k,
+                "drift_adjusted": True,
+            }
         )
-
-        return {
-            "daily_estimates": yz_estimator,
-            "overnight_component": overnight**2,
-            "opening_component": opening**2,
-            "intraday_component": gk_component - rs_component,
-            "average_volatility": np.mean(yz_estimator),
-            "current_estimate": yz_estimator[-1],
-            "annualized": np.mean(yz_estimator) * np.sqrt(252),
-            "drift_adjusted": True,
-        }
+        return result
 
     # Helper methods for GARCH and realized volatility
 
